@@ -16,3 +16,4 @@ Thumbs.db
 # 本地测试产物
 test_tmp/
 *.log
+.tidy.log
