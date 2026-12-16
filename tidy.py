@@ -14,9 +14,11 @@
     python tidy.py organize D:\\Downloads --apply
     python tidy.py undo     D:\\Downloads --apply
     python tidy.py dup      D:\\Downloads
+    python tidy.py dup      D:\\Downloads --csv 重复清单.csv
 """
 
 import argparse
+import csv
 import hashlib
 import json
 import shutil
@@ -265,6 +267,7 @@ def cmd_dup(args) -> int:
             by_size[f.stat().st_size].append(f)
 
     # 只有大小相同的文件才值得算哈希，能省掉大量无用的磁盘读取
+    # 每组存成 (单个文件大小, 哈希, 文件列表)，导出 CSV 时直接复用
     groups = []
     for size, files in by_size.items():
         if len(files) < 2:
@@ -274,14 +277,19 @@ def cmd_dup(args) -> int:
             by_hash[file_digest(f)].append(f)
         for digest, same in by_hash.items():
             if len(same) > 1:
-                groups.append((size, same))
+                groups.append((size, digest, same))
+
+    groups.sort(key=lambda g: g[0], reverse=True)
 
     if not groups:
         print("没有发现重复文件。")
+        if args.csv:
+            written = write_dup_csv(Path(args.csv).expanduser(), [])
+            print(f"已导出空表头到 {written}")
         return 0
 
     wasted = 0
-    for size, same in sorted(groups, key=lambda g: g[0], reverse=True):
+    for size, digest, same in groups:
         wasted += size * (len(same) - 1)
         print(f"\n重复 × {len(same)}    单个 {human_size(size)}")
         for f in same:
@@ -289,7 +297,34 @@ def cmd_dup(args) -> int:
 
     print(f"\n共 {len(groups)} 组重复，可释放约 {human_size(wasted)}。")
     print("本命令只做检测，不会删除任何文件。")
+
+    if args.csv:
+        written = write_dup_csv(Path(args.csv).expanduser(), groups)
+        rows = sum(len(same) for _, _, same in groups)
+        print(f"已导出 {len(groups)} 组 / {rows} 行到 {written}（每组第一个标 keep，其余标 duplicate）")
     return 0
+
+
+def write_dup_csv(target: Path, groups: list) -> Path:
+    """把查重结果写成 CSV。
+
+    编码用 utf-8-sig：带 BOM，Excel 双击打开中文不会变乱码。
+    组内第一个文件标 keep，其余标 duplicate，方便之后再按状态批量处理。
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["组号", "状态", "文件路径", "大小(字节)", "哈希"])
+        for index, (size, digest, same) in enumerate(groups, start=1):
+            for i, path in enumerate(same):
+                writer.writerow([
+                    index,
+                    "keep" if i == 0 else "duplicate",
+                    str(path.resolve()),
+                    size,
+                    digest,
+                ])
+    return target.resolve()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -315,6 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dup = sub.add_parser("dup", help="查找重复文件")
     p_dup.add_argument("path", help="要检查的目录")
+    p_dup.add_argument("--csv", metavar="文件", help="把结果导出成 CSV（Excel 可直接打开）")
     p_dup.set_defaults(func=cmd_dup)
 
     return parser
