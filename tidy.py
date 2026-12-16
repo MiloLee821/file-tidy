@@ -6,7 +6,13 @@
     scan      按文件类型统计某个目录
     organize  按类型把文件归类到子文件夹（默认只预览，加 --apply 才真正移动）
     undo      按移动日志把上一次整理回滚（默认只预览，加 --apply 才真正移动）
-    dup       用内容哈希找出重复文件
+    dup       用内容哈希找出重复文件，可加 --csv 导出清单
+    rules     查看当前生效的分类规则与来源
+
+分类规则可以在 ~/.tidy.toml 里覆盖，例如：
+
+    [categories]
+    设计稿 = ['.fig', '.sketch']
 
 用法示例：
     python tidy.py scan     D:\\Downloads
@@ -15,12 +21,15 @@
     python tidy.py undo     D:\\Downloads --apply
     python tidy.py dup      D:\\Downloads
     python tidy.py dup      D:\\Downloads --csv 重复清单.csv
+    python tidy.py rules
 """
 
 import argparse
 import csv
 import hashlib
 import json
+import os
+import re
 import shutil
 import sys
 import unicodedata
@@ -28,11 +37,16 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # 3.10 及以下走自带的兜底解析
+    tomllib = None
+
 # 移动日志文件名，写在被整理的目录里，记录"谁被移到了哪里"
 LOG_NAME = ".tidy.log"
 
-# 扩展名 -> 分类名。新增类型只要往对应集合里加扩展名即可。
-CATEGORIES = {
+# 内置分类：扩展名 -> 分类名。想临时加类型不必改代码，写进 ~/.tidy.toml 即可。
+BUILTIN_CATEGORIES = {
     "图片": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".heic", ".ico"},
     "文档": {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
              ".txt", ".md", ".csv", ".epub"},
@@ -44,6 +58,156 @@ CATEGORIES = {
     "安装包": {".exe", ".msi", ".apk", ".dmg", ".deb"},
 }
 OTHER = "其他"
+
+# 自定义规则的默认位置；测试或多套规则时可以用环境变量 TIDY_CONFIG 指到别处
+CONFIG_NAME = ".tidy.toml"
+
+# 运行时真正生效的规则，由 prepare_rules() 填好。
+# 放在模块级是为了让 category_of 这种被到处调用的小函数保持简单，不用层层传参。
+CATEGORIES = {name: set(exts) for name, exts in BUILTIN_CATEGORIES.items()}
+CATEGORY_ORIGIN = {name: "内置" for name in BUILTIN_CATEGORIES}
+CONFIG_PATH = None
+
+
+def config_path() -> Path:
+    """配置文件位置：优先环境变量 TIDY_CONFIG，否则用家目录下的 .tidy.toml。"""
+    override = os.environ.get("TIDY_CONFIG")
+    return Path(override).expanduser() if override else Path.home() / CONFIG_NAME
+
+
+def _quote_unicode_keys(text: str) -> str:
+    """给中文等非 ASCII 的分类名补上引号。
+
+    TOML 的裸键只允许 A-Z、a-z、0-9、下划线和连字符，`设计稿 = [...]` 其实不合法。
+    但这是最自然的写法，没人愿意为了配个分类名去记这条规则，所以这里替用户补引号。
+    """
+    lines = []
+    for line in text.splitlines():
+        body, sep, comment = line.partition("#")
+        match = re.match(r"^(\s*)([^=]+?)(\s*=\s*)(.*)$", body)
+        if match and not body.lstrip().startswith("["):
+            lead, key, eq, value = match.groups()
+            key = key.strip()
+            if not key.startswith(("\"", "'")):
+                try:
+                    key.encode("ascii")
+                except UnicodeEncodeError:
+                    body = f'{lead}"{key}"{eq}{value}'
+        lines.append(body + sep + comment)
+    return "\n".join(lines)
+
+
+def _parse_categories_fallback(text: str) -> dict:
+    """Python 3.10 及以下没有 tomllib，这里只解析 [categories] 段够用的子集。
+
+    支持 `名字 = ["扩展名", ...]`、单值 `名字 = "扩展名"`、数组跨行、行尾注释，
+    不做类型推断、不处理嵌套表——真要那么复杂就该装 3.11+ 了。
+    """
+    result = {}
+    section = None
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].split("#", 1)[0].strip()
+        i += 1
+        if not line:
+            continue
+        # 数组跨行：括号没配平就把下一行接上来
+        while line.count("[") > line.count("]") and i < len(lines):
+            line += " " + lines[i].split("#", 1)[0].strip()
+            i += 1
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().strip("\"'")
+            continue
+        if section != "categories" or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip().strip("\"'")
+        value = value.strip()
+        if value.startswith("[") and value.endswith("]"):
+            items = [item.strip().strip("\"'") for item in value[1:-1].split(",")]
+            result[key] = [item for item in items if item]
+        elif value:
+            result[key] = [value.strip("\"'")]
+    return {"categories": result} if result else {}
+
+
+def load_custom_categories(path: Path):
+    """读取配置文件里的 [categories]，返回 (自定义规则, 错误信息)。文件不存在不算错。"""
+    if not path.is_file():
+        return {}, None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {}, f"读不到配置文件 {path}：{exc}"
+
+    try:
+        data = tomllib.loads(text) if tomllib else _parse_categories_fallback(text)
+    except Exception:
+        # 中文分类名没加引号不是合法 TOML，补上引号再试一次
+        try:
+            relaxed = _quote_unicode_keys(text)
+            data = tomllib.loads(relaxed) if tomllib else _parse_categories_fallback(relaxed)
+        except Exception as exc:  # tomllib 的语法错误类型不止一种，统一兜住
+            return {}, f"配置文件 {path} 格式有误，已忽略：{exc}"
+
+    raw = data.get("categories") or {}
+    if not isinstance(raw, dict):
+        return {}, f"配置文件 {path} 里 categories 不是一张表，已忽略"
+
+    custom = {}
+    for name, exts in raw.items():
+        if isinstance(exts, str):
+            exts = [exts]
+        if not isinstance(exts, (list, tuple, set)):
+            continue
+        cleaned = set()
+        for ext in exts:
+            ext = str(ext).strip().lower()
+            if not ext:
+                continue
+            cleaned.add(ext if ext.startswith(".") else "." + ext)
+        if cleaned:
+            custom[str(name)] = cleaned
+    return custom, None
+
+
+def prepare_rules() -> str:
+    """把自定义规则合并到内置规则上，返回一行「本次生效了什么」的说明。
+
+    合并以扩展名为单位，自定义覆盖内置：把 .png 指到「设计稿」之后，.png 就不再算「图片」。
+    同名的分类（配置文件里也写了「图片」）则是把扩展名追加进原有那一类。
+    """
+    global CATEGORIES, CATEGORY_ORIGIN, CONFIG_PATH
+
+    path = config_path()
+    custom, error = load_custom_categories(path)
+    if error:
+        print(error, file=sys.stderr)
+
+    owner = {}
+    for name, exts in BUILTIN_CATEGORIES.items():
+        for ext in exts:
+            owner[ext] = name
+    origin = {name: "内置" for name in BUILTIN_CATEGORIES}
+    for name, exts in custom.items():
+        for ext in exts:
+            owner[ext] = name
+        origin[name] = "内置+自定义" if name in BUILTIN_CATEGORIES else "自定义"
+
+    # 保持内置顺序在前、自定义顺序在后，输出更稳定
+    ordered = list(BUILTIN_CATEGORIES) + [n for n in custom if n not in BUILTIN_CATEGORIES]
+    merged = {name: set() for name in ordered}
+    for ext, name in owner.items():
+        merged[name].add(ext)
+
+    CATEGORIES = merged
+    CATEGORY_ORIGIN = origin
+    CONFIG_PATH = path if custom else None
+
+    if custom:
+        return f"分类规则：内置 {len(BUILTIN_CATEGORIES)} 类 + 自定义 {len(custom)} 类（{path}）"
+    return f"分类规则：内置 {len(BUILTIN_CATEGORIES)} 类"
 
 
 def category_of(path: Path) -> str:
@@ -327,6 +491,26 @@ def write_dup_csv(target: Path, groups: list) -> Path:
     return target.resolve()
 
 
+def cmd_rules(args) -> int:
+    """打印当前生效的分类规则及其来源，排查「为什么这个文件被归到这里」时用。"""
+    path = config_path()
+    if CONFIG_PATH:
+        hint = ""
+    elif path.is_file():
+        hint = "（文件存在但没有可用的 [categories]，仅用内置规则）"
+    else:
+        hint = "（未找到，仅用内置规则）"
+    print(f"配置文件：{path}{hint}")
+    print()
+    print(f"{pad('分类', 10)}{pad('来源', 14)}扩展名")
+    print("-" * 64)
+    for name, exts in CATEGORIES.items():
+        origin = CATEGORY_ORIGIN.get(name, "内置")
+        print(f"{pad(name, 10)}{pad(origin, 14)}{' '.join(sorted(exts))}")
+    print(f"\n共 {len(CATEGORIES)} 个分类，其余扩展名归入「{OTHER}」。")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tidy.py",
@@ -353,12 +537,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_dup.add_argument("--csv", metavar="文件", help="把结果导出成 CSV（Excel 可直接打开）")
     p_dup.set_defaults(func=cmd_dup)
 
+    p_rules = sub.add_parser("rules", help="查看当前生效的分类规则与来源")
+    p_rules.set_defaults(func=cmd_rules)
+
     return parser
 
 
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+
+    notice = prepare_rules()
+    # 只有真的加载到自定义规则时才多打一行，否则普通用法的输出保持原样
+    if args.command != "rules" and CONFIG_PATH:
+        print(notice)
+
     return args.func(args)
 
 
