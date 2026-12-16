@@ -11,7 +11,7 @@
 | `scan` | 按类型统计目录，给出数量与占用空间 |
 | `organize` | 按类型把文件移动进分类子文件夹，默认只预览 |
 | `undo` | 按移动日志把上一次整理回滚，默认只预览 |
-| `dup` | 用内容哈希查找重复文件，报告可释放空间 |
+| `dup` | 用内容哈希查找重复文件，报告可释放空间，可导出 CSV |
 
 七个内置分类：图片、文档、视频、音频、压缩包、代码、安装包，其余归入「其他」。
 
@@ -24,6 +24,7 @@ python tidy.py organize ~/Downloads           # 预览，不动文件
 python tidy.py organize ~/Downloads --apply   # 确认后真正移动
 python tidy.py undo     ~/Downloads --apply   # 反悔了，一键移回原位
 python tidy.py dup      ~/Downloads
+python tidy.py dup      ~/Downloads --csv 重复清单.csv   # 顺便导出成表格
 ```
 
 要求 Python 3.8 及以上。
@@ -81,6 +82,16 @@ python tidy.py dup      ~/Downloads
 本命令只做检测，不会删除任何文件。
 ```
 
+`dup --csv` 导出（Excel 双击打开，中文不乱码）：
+
+```
+组号,状态,文件路径,大小(字节),哈希
+1,keep,C:\Users\29872\Downloads\a.jpg,7,5e1940…8fad0
+1,duplicate,C:\Users\29872\Downloads\b.png,7,5e1940…8fad0
+```
+
+每组第一个文件标 `keep`，其余标 `duplicate`，后续想批量删重复时按状态筛就行。不加 `--csv` 时输出与原来完全一致。
+
 ## 设计要点
 
 **默认只预览，`--apply` 才动手。** 涉及批量移动文件的工具，预览和执行的界限必须清楚，误操作代价太高。
@@ -92,6 +103,8 @@ python tidy.py dup      ~/Downloads
 **只处理顶层文件。** 遍历时不进子目录、跳过隐藏文件，避免碰到 `node_modules`、`.git` 这类目录内部的东西。整理完再跑一次会提示「没有需要整理的文件」，可重复执行。
 
 **查重先比大小再算哈希。** 大小不同的文件不可能相同，先用文件大小粗筛，只对候选文件计算 SHA-256，能省掉绝大部分磁盘读取。哈希分块计算，大文件不会一次性读进内存。
+
+**导出的 CSV 带 BOM。** 用 `utf-8-sig` 而不是纯 `utf-8`，Excel 双击打开中文表头不会变成乱码；代价是非 Excel 程序读第一格时会看到 BOM，这是为「直接在 Windows 上双击」做的取舍。
 
 **表格按显示宽度对齐。** 中文在终端占两格，直接用 `len()` 算宽度会错位，所以用 `unicodedata.east_asian_width` 判断全角字符。
 
@@ -108,7 +121,6 @@ file-tidy/
 
 ## 可以继续扩展的方向
 
-- 加 `--csv` 把整理计划或查重结果导出为表格
 - 支持配置文件自定义分类规则
 - 增加文件修改时间归档模式（按年/月建文件夹）
 
