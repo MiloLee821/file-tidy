@@ -2,25 +2,32 @@
 # -*- coding: utf-8 -*-
 """tidy.py —— 命令行文件整理工具（仅用标准库，无需安装任何依赖）
 
-三个子命令：
+四个子命令：
     scan      按文件类型统计某个目录
     organize  按类型把文件归类到子文件夹（默认只预览，加 --apply 才真正移动）
+    undo      按移动日志把上一次整理回滚（默认只预览，加 --apply 才真正移动）
     dup       用内容哈希找出重复文件
 
 用法示例：
     python tidy.py scan     D:\\Downloads
     python tidy.py organize D:\\Downloads
     python tidy.py organize D:\\Downloads --apply
+    python tidy.py undo     D:\\Downloads --apply
     python tidy.py dup      D:\\Downloads
 """
 
 import argparse
 import hashlib
+import json
 import shutil
 import sys
 import unicodedata
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
+
+# 移动日志文件名，写在被整理的目录里，记录"谁被移到了哪里"
+LOG_NAME = ".tidy.log"
 
 # 扩展名 -> 分类名。新增类型只要往对应集合里加扩展名即可。
 CATEGORIES = {
@@ -132,18 +139,105 @@ def cmd_organize(args) -> int:
     print(f"目录：{root}    模式：{mode}\n")
 
     moved = 0
+    records = []
     for src, dst in plan:
         if args.apply:
             dst.parent.mkdir(exist_ok=True)
             dst = unique_path(dst)  # 目标重名时自动加序号，绝不覆盖
             shutil.move(str(src), str(dst))
+            # 记录相对路径，目录整体搬家后日志依然可用
+            records.append({
+                "time": datetime.now().isoformat(timespec="seconds"),
+                "from": src.relative_to(root).as_posix(),
+                "to": dst.relative_to(root).as_posix(),
+            })
             moved += 1
         print(f"  {src.name}  ->  {dst.parent.name}/{dst.name}")
 
     if args.apply:
-        print(f"\n完成，共移动 {moved} 个文件。")
+        append_log(root, records)
+        print(f"\n完成，共移动 {moved} 个文件。想反悔可以执行 undo。")
     else:
         print(f"\n预览结束，共 {len(plan)} 个文件待整理。确认无误后加 --apply 真正执行。")
+    return 0
+
+
+def append_log(root: Path, records: list) -> None:
+    """把这一轮的移动记录追加进日志。
+
+    用 JSON Lines（一行一条）而不是一个大 JSON 数组：
+    追加时不用读全文再整体回写，日志被写到一半中断也只坏最后一行。
+    """
+    if not records:
+        return
+    with (root / LOG_NAME).open("a", encoding="utf-8") as fh:
+        for record in records:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def read_log(root: Path) -> list:
+    """读取日志；单行损坏只跳过那一行，不让整份日志作废。"""
+    log = root / LOG_NAME
+    if not log.is_file():
+        return []
+    records = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return records
+
+
+def cmd_undo(args) -> int:
+    """按日志倒序把文件移回原位。
+
+    倒序是必须的：同日多次整理可能把同一个文件移动过两次，
+    正序回滚会让它停在中间位置。
+    """
+    root = Path(args.path).expanduser()
+    if not root.is_dir():
+        print(f"目录不存在：{root}", file=sys.stderr)
+        return 1
+
+    records = read_log(root)
+    if not records:
+        print("没有可回滚的整理记录（找不到 .tidy.log）。")
+        return 0
+
+    mode = "正式回滚" if args.apply else "预览（不会改动任何文件）"
+    print(f"目录：{root}    模式：{mode}\n")
+
+    restored = 0
+    skipped = 0
+    for record in reversed(records):
+        src = root / record["from"]
+        dst = root / record["to"]
+
+        if not dst.exists():
+            print(f"  跳过 {record['to']}：文件已不在移动后的位置")
+            skipped += 1
+            continue
+        if src.exists():
+            print(f"  跳过 {record['from']}：原位置已被其他文件占用")
+            skipped += 1
+            continue
+
+        if args.apply:
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst), str(src))
+            restored += 1
+        print(f"  {record['to']}  ->  {record['from']}")
+
+    if args.apply:
+        (root / LOG_NAME).unlink(missing_ok=True)
+        tail = f"，跳过 {skipped} 个" if skipped else ""
+        print(f"\n完成，共回滚 {restored} 个文件{tail}。")
+    else:
+        print(f"\n预览结束，共 {len(records) - skipped} 个文件可回滚。确认后加 --apply 真正执行。")
     return 0
 
 
@@ -213,6 +307,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_org.add_argument("path", help="要整理的目录")
     p_org.add_argument("--apply", action="store_true", help="真正执行移动，不加则只预览")
     p_org.set_defaults(func=cmd_organize)
+
+    p_undo = sub.add_parser("undo", help="按日志回滚上一次整理")
+    p_undo.add_argument("path", help="要回滚的目录")
+    p_undo.add_argument("--apply", action="store_true", help="真正执行回滚，不加则只预览")
+    p_undo.set_defaults(func=cmd_undo)
 
     p_dup = sub.add_parser("dup", help="查找重复文件")
     p_dup.add_argument("path", help="要检查的目录")
